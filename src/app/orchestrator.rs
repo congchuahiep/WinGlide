@@ -18,8 +18,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::messages::{
-    WM_APP_DESKTOP_CHANGED, WM_APP_INVALIDATE_CACHE, WM_APP_RELOAD_CONFIG, WM_APP_UNCOMBINE,
-    WM_USER_TRAYICON,
+    WM_APP_DESKTOP_CHANGED, WM_APP_HOTKEY_STATUS, WM_APP_INVALIDATE_CACHE, WM_APP_RELOAD_CONFIG,
+    WM_APP_UNCOMBINE, WM_USER_TRAYICON,
 };
 use crate::app_setting::AppConfig;
 use crate::event::{self, InvalidateSource};
@@ -139,11 +139,11 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns an error if it fails to initialize [`TaskbarEnumerator`], [`HotkeyManager`],
-    /// create the Win32 hidden window, or register the system tray icon ([`TrayIcon`]).
+    /// Returns an error if it fails to initialize [`TaskbarEnumerator`], create the
+    /// Win32 hidden window, or register the system tray icon ([`TrayIcon`]).
     pub fn new(config: &AppConfig) -> anyhow::Result<Self> {
         let enumerator = TaskbarEnumerator::new()?;
-        let hotkey_manager = HotkeyManager::new(config)?;
+        let hotkey_manager = HotkeyManager::new(config);
         let key_hook = LowLevelKeyHook::new();
         key_hook.set_hotkeys(&hotkey_manager.low_level_hotkeys());
         let uncombine_manager = Box::new(UncombineManager::new());
@@ -254,7 +254,9 @@ impl App {
             WM_HOTKEY => self.handle_hotkey(msg.wParam),
             WM_APP_UNCOMBINE => self.handle_uncombine(msg.wParam),
             WM_APP_INVALIDATE_CACHE => self.handle_cache_invalidate(msg.wParam),
-            WM_APP_RELOAD_CONFIG => self.handle_reload_config(),
+            WM_APP_RELOAD_CONFIG => {
+                self.handle_reload_config();
+            }
             _ => {}
         }
     }
@@ -279,9 +281,9 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
-            WM_APP_RELOAD_CONFIG => {
-                self.handle_reload_config();
-                Some(LRESULT(0))
+            WM_APP_RELOAD_CONFIG => Some(LRESULT(self.handle_reload_config() as isize)),
+            WM_APP_HOTKEY_STATUS => {
+                Some(LRESULT(self.hotkey_manager.conflict_mask() as isize))
             }
             // The indicator thread saw a virtual-desktop switch. In tray mode the
             // icon itself is the indicator, so repaint its number.
@@ -484,7 +486,10 @@ impl App {
 }
 
 impl App {
-    fn handle_reload_config(&mut self) {
+    /// Reloads the persisted config into every component and returns the
+    /// conflicting-hotkey mask so the Settings UI can refresh its warnings from
+    /// the reply to `WM_APP_RELOAD_CONFIG`.
+    fn handle_reload_config(&mut self) -> u32 {
         info!("Reloading configuration...");
         let config = AppConfig::load();
         self.tray_badge = config.tray_badge;
@@ -497,9 +502,7 @@ impl App {
             false => self.uncombine_manager.restore_all(),
         }
 
-        if let Err(e) = self.hotkey_manager.reload(&config) {
-            error!("Failed to reload hotkeys: {}", e);
-        }
+        self.hotkey_manager.reload(&config);
 
         self.key_hook
             .set_hotkeys(&self.hotkey_manager.low_level_hotkeys());
@@ -534,6 +537,7 @@ impl App {
         self.tray_icon.set_badge(badge);
 
         info!("Configuration reloaded successfully.");
+        self.hotkey_manager.conflict_mask()
     }
 
     /// Handles global hotkey press events.

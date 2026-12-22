@@ -4,16 +4,21 @@
 //! disk, apply the change, save it, then poke the background app so it reloads.
 //! Re-reading instead of mutating a copy captured at render time is what the old
 //! handlers did by hand; here it is one helper, so a change can never be computed
-//! from a stale `AppConfig`.
+//! from a stale `AppConfig`. Changes that can alter hotkey registration go through
+//! [`Settings::apply_hotkeys`], which waits for the background app's reply so the
+//! conflicting-hotkey warnings refresh in the same click.
 //!
-//! This module also owns the IPC helper that pokes the background app and the job
-//! object that ties the UI process to it.
+//! This module also owns the IPC helpers that talk to the background app and the
+//! job object that ties the UI process to it.
 
 use crate::app_setting::hotkey_button;
 use crate::app_setting::setting_item::SettingItem;
 use crate::app_setting::AppConfig;
+use crate::hotkey::{
+    HOTKEY_ID_CYCLE_LEFT, HOTKEY_ID_CYCLE_RIGHT, HOTKEY_ID_JUMP_DESKTOP_FIRST,
+};
 use std::os::windows::io::AsRawHandle;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HWND, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -21,27 +26,72 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_WIN};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_SHOWNORMAL,
+};
 use windows_core::w;
 use windows_reactor::*;
 
+/// Bound for the synchronous conflict query when the Settings window opens.
+const STATUS_TIMEOUT_MS: u32 = 500;
+/// Bound for the synchronous reload after a hotkey change. The background app can
+/// uncombine windows before re-registering hotkeys, so allow a little more room.
+const RELOAD_TIMEOUT_MS: u32 = 2000;
+
+/// The background app's hidden message window, when it is running.
+fn background_window() -> Option<HWND> {
+    unsafe {
+        FindWindowW(windows::core::w!("WinGlideTray"), windows::core::PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.is_invalid())
+    }
+}
+
+/// Sends `msg` to the background app synchronously and returns the numeric reply
+/// (for `WM_APP_RELOAD_CONFIG` / `WM_APP_HOTKEY_STATUS` this is the conflict mask).
+/// `None` when the background app is not running or does not reply in time.
+fn query_background(msg: u32, timeout_ms: u32) -> Option<usize> {
+    let hwnd = background_window()?;
+    let mut result = 0usize;
+    let replied = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            timeout_ms,
+            Some(&mut result),
+        )
+    };
+    (replied.0 != 0).then_some(result)
+}
+
 /// Sends a signal to reload the configuration to the background process
 fn send_reload_signal() {
-    unsafe {
-        if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-            windows::core::w!("WinGlideTray"),
-            windows::core::PCWSTR::null(),
-        ) {
-            if !hwnd.is_invalid() {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd),
-                    crate::app::messages::WM_APP_RELOAD_CONFIG,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-            }
+    if let Some(hwnd) = background_window() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                crate::app::messages::WM_APP_RELOAD_CONFIG,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
+}
+
+/// Asks the background app which configured hotkeys are unavailable right now.
+fn query_hotkey_conflicts() -> Option<u32> {
+    query_background(crate::app::messages::WM_APP_HOTKEY_STATUS, STATUS_TIMEOUT_MS)
+        .map(|mask| mask as u32)
+}
+
+/// Reloads the background config and returns the fresh conflict mask from the
+/// reply to `WM_APP_RELOAD_CONFIG`.
+fn reload_and_query_conflicts() -> Option<u32> {
+    query_background(crate::app::messages::WM_APP_RELOAD_CONFIG, RELOAD_TIMEOUT_MS)
+        .map(|mask| mask as u32)
 }
 
 /// The two hotkey slots, so a capture can be attributed to one of them.
@@ -83,6 +133,9 @@ enum Message {
 struct Settings {
     config: AppConfig,
     autostart: bool,
+    /// Bitmask of configured hotkeys the background app could not register (see
+    /// [`crate::hotkey::HotkeyManager::conflict_mask`]).
+    hotkey_conflicts: u32,
     /// Which cycle hotkey is being captured, if any. Owned here because a
     /// `WH_KEYBOARD_LL` hook is a process-wide singleton: one capture at a time,
     /// and the buttons only reflect it.
@@ -92,40 +145,73 @@ struct Settings {
 }
 
 impl Settings {
-    /// Applies one change to the persisted config and tells the background app.
+    /// Persists one change and updates the copy rendered in this window.
     ///
     /// Loading first (rather than mutating the copy rendered last) keeps this window
     /// from overwriting an edit the file received in the meantime.
-    fn apply(&mut self, change: impl FnOnce(&mut AppConfig)) {
+    fn save_change(&mut self, change: impl FnOnce(&mut AppConfig)) {
         let mut config = AppConfig::load();
         change(&mut config);
         config.save();
         self.config = config;
+    }
+
+    /// Applies one change to the persisted config and tells the background app.
+    fn apply(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        self.save_change(change);
         send_reload_signal();
+    }
+
+    /// Applies a change that can alter hotkey registration and waits for the
+    /// background app to reload, so the conflict warnings update right away.
+    fn apply_hotkeys(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        self.save_change(change);
+        if let Some(mask) = reload_and_query_conflicts() {
+            self.hotkey_conflicts = mask;
+        }
+    }
+
+    fn hotkey_conflicted(&self, id: i32) -> bool {
+        self.hotkey_conflicts & (1u32 << id as u32) != 0
+    }
+
+    fn jump_desktop_conflicted(&self) -> bool {
+        (HOTKEY_ID_JUMP_DESKTOP_FIRST..HOTKEY_ID_JUMP_DESKTOP_FIRST + 9)
+            .any(|id| self.hotkey_conflicted(id))
     }
 
     fn taskbar_section(&self, context: &ViewContext<Self>) -> View {
         // One cycle button: the combination it holds, and a capture while it is the
         // slot being listened to.
         let cycle = |slot: CycleHotkey, title: &str| {
-            let (modifiers, vk) = match slot {
+            let (modifiers, vk, hotkey_id) = match slot {
                 CycleHotkey::Left => (
                     self.config.hotkey_left_modifiers,
                     self.config.hotkey_left_vk,
+                    HOTKEY_ID_CYCLE_LEFT,
                 ),
                 CycleHotkey::Right => (
                     self.config.hotkey_right_modifiers,
                     self.config.hotkey_right_vk,
+                    HOTKEY_ID_CYCLE_RIGHT,
                 ),
             };
-            SettingItem::new(title)
+            let item = SettingItem::new(title)
                 .enabled(self.config.cycle_taskbar_based)
                 .action(hotkey_button::hotkey_button(
                     (modifiers, vk),
                     self.config.cycle_taskbar_based,
                     self.listening == Some(slot),
                     context.message(Message::StartCapture(slot)),
+                ));
+            if self.config.cycle_taskbar_based && self.hotkey_conflicted(hotkey_id) {
+                item.warning(format!(
+                    "{} is already in use by another app",
+                    hotkey_button::format_hotkey(modifiers, vk)
                 ))
+            } else {
+                item
+            }
         };
 
         StackPanel::new().spacing(4.0).children((
@@ -177,6 +263,28 @@ impl Settings {
                     context.callback(move |checked| Message::JumpModifierChanged(flag, checked)),
                 )
                 .content(label)
+        };
+
+        let jump_desktop = SettingItem::new("Jump to Desktop")
+            .icon('\u{E7B5}')
+            .description("Change the desktop by index. e.g Alt+1, Alt+2")
+            .action(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(2.0)
+                    .margin(Thickness::new(0.0, 0.0, 10.0, 0.0))
+                    .children((
+                        modifier("Ctrl", MOD_CONTROL.0),
+                        modifier("Alt", MOD_ALT.0),
+                        modifier("Win", MOD_WIN.0),
+                    )),
+            );
+        let jump_desktop = if self.config.jump_desktop_modifiers != 0
+            && self.jump_desktop_conflicted()
+        {
+            jump_desktop.warning("Some shortcuts are already in use")
+        } else {
+            jump_desktop
         };
 
         StackPanel::new().spacing(4.0).children((
@@ -237,20 +345,7 @@ impl Settings {
                     Message::TrayBadgeChanged,
                     context,
                 )),
-            SettingItem::new("Jump to Desktop")
-                .icon('\u{E7B5}')
-                .description("Change the desktop by index. e.g Alt+1, Alt+2")
-                .action(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(2.0)
-                        .margin(Thickness::new(0.0, 0.0, 10.0, 0.0))
-                        .children((
-                            modifier("Ctrl", MOD_CONTROL.0),
-                            modifier("Alt", MOD_ALT.0),
-                            modifier("Win", MOD_WIN.0),
-                        )),
-                ),
+            jump_desktop,
         ))
     }
 
@@ -309,6 +404,7 @@ impl Component for Settings {
         Self {
             config: AppConfig::load(),
             autostart: crate::app::autostart::is_autostart_enabled(),
+            hotkey_conflicts: query_hotkey_conflicts().unwrap_or(0),
             listening: None,
             #[cfg(feature = "updater")]
             update: UpdateCheck::default(),
@@ -321,7 +417,7 @@ impl Component for Settings {
                 self.apply(|config| config.uncombine_mode = on);
             }
             Message::CycleTaskbarChanged(on) => {
-                self.apply(|config| {
+                self.apply_hotkeys(|config| {
                     config.cycle_taskbar_based = on;
                     // Cycling walks taskbar buttons; grouped buttons have none to
                     // walk, so turning cycling on uncombines.
@@ -345,7 +441,7 @@ impl Component for Settings {
                 if let Some((modifiers, vk)) = result {
                     // Capturing what the other slot already uses swaps the two, so the
                     // cycle hotkeys can never end up identical.
-                    self.apply(|config| match slot {
+                    self.apply_hotkeys(|config| match slot {
                         CycleHotkey::Left => {
                             if config.hotkey_right_modifiers == modifiers
                                 && config.hotkey_right_vk == vk
@@ -388,7 +484,7 @@ impl Component for Settings {
                 self.apply(|config| config.tray_badge = on);
             }
             Message::JumpModifierChanged(flag, checked) => {
-                self.apply(|config| {
+                self.apply_hotkeys(|config| {
                     if checked {
                         config.jump_desktop_modifiers |= flag;
                     } else {

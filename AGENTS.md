@@ -274,7 +274,7 @@ Things that look like details but matter:
 ### Hotkey dispatch (hotkey/manager.rs + hotkey/low_level_hook.rs)
 
 - Every hotkey is **first offered to `RegisterHotKey`**. On success the system owns the combination, consumes the key before it reaches the focused window, and posts `WM_HOTKEY`; this also works while an elevated window has focus, for combinations that include a modifier.
-- If `RegisterHotKey` fails and the combination has a **Win** modifier, the hotkey falls back to `LowLevelHook`. This is the path for combinations Windows already owns — `Win+1`..`Win+9`, `Win+L`, `Win+E`, ... — which fail with `ERROR_HOTKEY_ALREADY_REGISTERED (1409)`. The hook is therefore still the mechanism for overriding Windows shortcuts; it is no longer the mechanism for every Win combination. A non-Win failure is a real conflict and is reported as an error.
+- If `RegisterHotKey` fails and the combination has a **Win** modifier, the hotkey falls back to `LowLevelHook`. This is the path for combinations Windows already owns — `Win+1`..`Win+9`, `Win+L`, `Win+E`, ... — which fail with `ERROR_HOTKEY_ALREADY_REGISTERED (1409)`. The hook is therefore still the mechanism for overriding Windows shortcuts; it is no longer the mechanism for every Win combination. A non-Win failure is marked `HotkeyDispatch::Unavailable` (skipped and logged) instead of failing startup, so a conflict never prevents the app from starting. `HotkeyManager::conflict_mask()` reports a bit per unavailable hotkey ID (`HOTKEY_ID_*` constants, IDs 1, 2, 11..=19); the Settings UI reads it through `WM_APP_HOTKEY_STATUS` and the reply to `WM_APP_RELOAD_CONFIG`, and draws a critical-coloured warning under the affected card (the configured value stays visible so the user can replace it).
 - A hook installed by a non-elevated process does **not** receive input destined for an elevated window (UIPI), so hook-dispatched hotkeys are best-effort while an elevated window has focus. Registered hotkeys with modifiers do not have that limitation; prefer `RegisterHotKey` whenever the OS does not already own the combo.
 - `HotkeyManager::low_level_hotkeys()` hands only the fallback hotkeys to `LowLevelKeyHook::set_hotkeys()` (called from `App::new` and `handle_reload_config`, both on the main message-loop thread).
 - The generic `WH_KEYBOARD_LL` proc matches `(modifiers, vk)` with exact modifier semantics (mirrors `RegisterHotKey`), swallows the key (`LRESULT(1)`) so the native Windows behavior never fires, and posts `WM_HOTKEY` with the same hotkey ID, so `App::handle_hotkey` / `action_from_id` work unchanged for both mechanisms (including auto-repeat drain).
@@ -290,13 +290,14 @@ All IDs are defined in `app/messages.rs`; the event hooks and the Settings UI im
 
 - `WM_APP_UNCOMBINE = WM_USER + 0x100` - uncombine a new window (posted to the main thread)
 - `WM_APP_INVALIDATE_CACHE = WM_USER + 0x101` - invalidate button cache (posted to the main thread)
-- `WM_APP_RELOAD_CONFIG = WM_USER + 0x102` - signal background process to reload configuration (posted to hidden window `WinGlideTray`)
+- `WM_APP_RELOAD_CONFIG = WM_USER + 0x102` - reload configuration; sent to hidden window `WinGlideTray` (posted for changes unrelated to hotkeys, `SendMessageTimeoutW` for hotkey changes so the reply carries the new conflict mask)
+- `WM_APP_HOTKEY_STATUS = WM_USER + 0x104` - query the conflict bitmask from the hidden window
 - `WM_USER_TRAYICON = WM_USER + 0x200` - tray icon callback message
 
 ### Single-instance & IPC
 
 - Two named mutexes: `Global\WinGlide_BackgroundMutex` and `Global\WinGlide_SettingsUIMutex`.
-- The Settings UI and tray actions talk to the background app by `PostMessageW` to the hidden window class `WinGlideTray` (reload config, restart as admin, tray commands).
+- The Settings UI and tray actions talk to the background app through the hidden window class `WinGlideTray`: `PostMessageW` for ordinary reloads, `SendMessageTimeoutW` for the hotkey conflict query and for hotkey-changing reloads whose numeric reply is the conflict mask. A timeout or missing window leaves the previous warnings untouched.
 - Hidden window has `WS_EX_LAYERED | WS_EX_TOOLWINDOW`, class `WinGlideTray`; the `App` pointer is stashed in `GWLP_USERDATA` for the static `window_proc`.
 
 ### Hotkey auto-repeat protection

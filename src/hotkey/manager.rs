@@ -18,6 +18,10 @@
 //! elevated window (UIPI), so hook-dispatched hotkeys are best-effort while an elevated
 //! window has focus. Registered hotkeys with modifiers do not have that limitation.
 //!
+//! A non-Win combination that `RegisterHotKey` refuses is marked
+//! [`HotkeyDispatch::Unavailable`] instead of failing startup: the hotkey is skipped,
+//! and [`HotkeyManager::conflict_mask`] reports it to the Settings UI.
+//!
 //! Both mechanisms post `WM_HOTKEY` with the same IDs, so
 //! [`HotkeyManager::action_from_id`] works uniformly.
 
@@ -38,6 +42,14 @@ fn is_already_registered(code: i32) -> bool {
     (code & 0xFFFF) == ERROR_HOTKEY_ALREADY_REGISTERED
 }
 
+/// Hotkey ID for [`HotkeyAction::CycleLeft`].
+pub const HOTKEY_ID_CYCLE_LEFT: i32 = 1;
+/// Hotkey ID for [`HotkeyAction::CycleRight`].
+pub const HOTKEY_ID_CYCLE_RIGHT: i32 = 2;
+/// First hotkey ID for `Jump to Desktop`: desktop indices 0..=8 use
+/// `HOTKEY_ID_JUMP_DESKTOP_FIRST..HOTKEY_ID_JUMP_DESKTOP_FIRST + 9`.
+pub const HOTKEY_ID_JUMP_DESKTOP_FIRST: i32 = 11;
+
 /// How a hotkey is delivered to the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyDispatch {
@@ -45,6 +57,9 @@ enum HotkeyDispatch {
     Registered,
     /// Intercepted by the low-level keyboard hook; we post `WM_HOTKEY` ourselves.
     LowLevelHook,
+    /// `RegisterHotKey` failed and the low-level hook does not apply; the hotkey is
+    /// skipped so the app still starts.
+    Unavailable,
 }
 
 /// Actions that can be triggered by global hotkeys.
@@ -106,14 +121,14 @@ impl Hotkey {
     /// On success the system owns the combination and posts `WM_HOTKEY`, which also
     /// means the key never reaches the focused window. If the combination has a Win
     /// modifier and registration fails, Windows (or another application) already owns
-    /// it and the hotkey falls back to the low-level hook. A non-Win failure is a real
-    /// configuration conflict and is returned as an error.
-    fn register(&mut self) -> anyhow::Result<()> {
+    /// it and the hotkey falls back to the low-level hook. Any other failure leaves the
+    /// hotkey [`HotkeyDispatch::Unavailable`] and is only logged: a conflict must not
+    /// prevent the app from starting.
+    fn register(&mut self) {
         match unsafe { RegisterHotKey(None, self.id, self.modifiers, self.vk) } {
             Ok(()) => {
                 self.dispatch = HotkeyDispatch::Registered;
                 info!(id = self.id, combo = %self.combo(), "hotkey registered");
-                Ok(())
             }
             Err(error) if self.has_win_modifier() => {
                 let code = error.code().0;
@@ -132,9 +147,24 @@ impl Hotkey {
                         "RegisterHotKey failed; using the low-level hook"
                     );
                 }
-                Ok(())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                self.dispatch = HotkeyDispatch::Unavailable;
+                if is_already_registered(error.code().0) {
+                    warn!(
+                        id = self.id,
+                        combo = %self.combo(),
+                        "hotkey is already in use; skipping it"
+                    );
+                } else {
+                    warn!(
+                        id = self.id,
+                        combo = %self.combo(),
+                        error = %error,
+                        "RegisterHotKey failed; skipping it"
+                    );
+                }
+            }
         }
     }
 
@@ -158,14 +188,14 @@ fn build_hotkeys(config: &crate::app_setting::AppConfig) -> Vec<Hotkey> {
 
     if config.cycle_taskbar_based {
         hotkeys.push(Hotkey {
-            id: 1,
+            id: HOTKEY_ID_CYCLE_LEFT,
             action: HotkeyAction::CycleLeft,
             modifiers: HOT_KEY_MODIFIERS(config.hotkey_left_modifiers),
             vk: config.hotkey_left_vk,
             dispatch: HotkeyDispatch::Registered,
         });
         hotkeys.push(Hotkey {
-            id: 2,
+            id: HOTKEY_ID_CYCLE_RIGHT,
             action: HotkeyAction::CycleRight,
             modifiers: HOT_KEY_MODIFIERS(config.hotkey_right_modifiers),
             vk: config.hotkey_right_vk,
@@ -176,7 +206,7 @@ fn build_hotkeys(config: &crate::app_setting::AppConfig) -> Vec<Hotkey> {
     if config.jump_desktop_modifiers != 0 {
         for i in 1..=9 {
             hotkeys.push(Hotkey {
-                id: 10 + i as i32,
+                id: HOTKEY_ID_JUMP_DESKTOP_FIRST + i as i32 - 1,
                 action: HotkeyAction::SwitchVirtualDesktop(i as u32 - 1),
                 modifiers: HOT_KEY_MODIFIERS(config.jump_desktop_modifiers),
                 vk: 0x30 + i as u32,
@@ -202,43 +232,23 @@ impl HotkeyManager {
     /// - ID 2: `Alt+]` -> Cycle right ([`HotkeyAction::CycleRight`]).
     /// - ID 11-19: `Alt+1` -> `Alt+9` -> Switch to respective VD ([`HotkeyAction::SwitchVirtualDesktop`]).
     ///
-    /// TODO: Allow users to customize hotkeys.
+    /// Hotkeys that cannot be claimed are skipped instead of failing initialization; see
+    /// [`Self::conflict_mask`].
     ///
-    /// # Errors
-    /// Returns an error if it fails to register one or more hotkeys (usually due to a conflict with
-    /// another software).
-    pub fn new(config: &crate::app_setting::AppConfig) -> anyhow::Result<Self> {
+    /// TODO: Allow users to customize hotkeys.
+    pub fn new(config: &crate::app_setting::AppConfig) -> Self {
         let mut this = Self {
             hotkeys: build_hotkeys(config),
         };
-        this.register_all(true)?;
-        Ok(this)
+        this.register_all();
+        this
     }
 
     /// Registers every hotkey and records which mechanism each one uses.
-    ///
-    /// `strict` controls whether a failure is fatal. Startup is strict; reload keeps the
-    /// existing behaviour of logging a warning and continuing with the hotkeys that did
-    /// register.
-    fn register_all(&mut self, strict: bool) -> anyhow::Result<()> {
-        let mut errors = Vec::new();
-
+    fn register_all(&mut self) {
         for hotkey in &mut self.hotkeys {
-            if let Err(error) = hotkey.register() {
-                errors.push(format!("ID {} ({}): {error}", hotkey.id, hotkey.combo()));
-            }
+            hotkey.register();
         }
-
-        if errors.is_empty() {
-            return Ok(());
-        }
-
-        if strict {
-            anyhow::bail!("Failed to register hotkeys: {}", errors.join("; "));
-        }
-
-        warn!("Failed to reload some hotkeys: {:?}", errors);
-        Ok(())
     }
 
     /// Unregisters all hotkeys established with Windows.
@@ -248,6 +258,17 @@ impl HotkeyManager {
         for hotkey in &self.hotkeys {
             hotkey.unregister();
         }
+    }
+
+    /// Bitmask of hotkeys that could not be registered: bit `id` is set for every
+    /// hotkey whose ID is one of the `HOTKEY_ID_*` constants.
+    ///
+    /// The Settings UI reads this over `WM_APP_HOTKEY_STATUS` to flag the affected rows.
+    pub fn conflict_mask(&self) -> u32 {
+        self.hotkeys
+            .iter()
+            .filter(|h| h.dispatch == HotkeyDispatch::Unavailable)
+            .fold(0, |mask, h| mask | (1u32 << h.id as u32))
     }
 
     /// Returns the hotkeys that `RegisterHotKey` could not claim and that are therefore
@@ -270,10 +291,10 @@ impl HotkeyManager {
     }
 
     /// Reloads the hotkey configuration: unregisters old ones, loads new ones, and registers them again.
-    pub fn reload(&mut self, config: &crate::app_setting::AppConfig) -> anyhow::Result<()> {
+    pub fn reload(&mut self, config: &crate::app_setting::AppConfig) {
         self.unregister_all();
         self.hotkeys = build_hotkeys(config);
-        self.register_all(false)
+        self.register_all();
     }
 }
 
@@ -285,12 +306,30 @@ impl Drop for HotkeyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::is_already_registered;
+    use super::*;
 
     #[test]
     fn recognises_the_already_registered_code() {
         // HRESULT_FROM_WIN32(ERROR_HOTKEY_ALREADY_REGISTERED)
         assert!(is_already_registered(0x8007_0581u32 as i32));
         assert!(!is_already_registered(0x8007_0005u32 as i32));
+    }
+
+    #[test]
+    fn conflict_mask_marks_only_unavailable_hotkeys() {
+        let mut manager = HotkeyManager {
+            hotkeys: build_hotkeys(&crate::app_setting::AppConfig::default()),
+        };
+        for hotkey in &mut manager.hotkeys {
+            hotkey.dispatch = HotkeyDispatch::Registered;
+        }
+        manager.hotkeys[0].dispatch = HotkeyDispatch::Unavailable;
+        manager.hotkeys[2].dispatch = HotkeyDispatch::Unavailable;
+        manager.hotkeys[3].dispatch = HotkeyDispatch::LowLevelHook;
+
+        assert_eq!(
+            manager.conflict_mask(),
+            (1u32 << HOTKEY_ID_CYCLE_LEFT) | (1u32 << HOTKEY_ID_JUMP_DESKTOP_FIRST)
+        );
     }
 }

@@ -28,6 +28,9 @@
 //! Children are an array (`[..]`): every child of a card is a `SettingItem`, so an
 //! array is the one shape that covers any number of them, and `.children(..)`
 //! takes any iterator anyway.
+//!
+//! A card can also show a `.warning(..)` line under its description in the text
+//! column; it is drawn in the theme's critical colour.
 
 use windows_reactor::*;
 
@@ -35,6 +38,7 @@ use windows_reactor::*;
 pub struct SettingItem {
     title: Option<String>,
     description: Option<String>,
+    warning: Option<String>,
     icon: Option<char>,
     action: Option<View>,
     children: Vec<SettingItem>,
@@ -47,6 +51,7 @@ impl SettingItem {
         Self {
             title: Some(title.into()),
             description: None,
+            warning: None,
             icon: None,
             action: None,
             children: Vec::new(),
@@ -59,6 +64,7 @@ impl SettingItem {
         Self {
             title: None,
             description: Some(description.into()),
+            warning: None,
             icon: None,
             action: None,
             children: Vec::new(),
@@ -69,6 +75,12 @@ impl SettingItem {
     /// Secondary text, drawn smaller and dimmer under the title.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Critical-coloured message under the description inside the text column.
+    pub fn warning(mut self, warning: impl Into<String>) -> Self {
+        self.warning = Some(warning.into());
         self
     }
 
@@ -200,19 +212,36 @@ fn text_cell(item: &SettingItem, left: f64) -> View {
         .content(text_stack(item))
 }
 
-/// Title and description, with only the lines that actually exist.
+/// Title, description and warning, with only the lines that actually exist.
 ///
-/// Keeping an always-present empty `TextBlock` for the missing line still cost the
+/// Keeping an always-present empty `TextBlock` for a missing line still cost the
 /// stack's 2px gap, which showed up as stray padding above every note.
 fn text_stack(item: &SettingItem) -> View {
-    match (&item.title, &item.description) {
-        (Some(title), Some(description)) => StackPanel::new()
+    match (&item.title, &item.description, &item.warning) {
+        (None, None, None) => placeholder(),
+        (Some(title), None, None) => title_text(title).into(),
+        (None, Some(description), None) => description_text(description).into(),
+        (None, None, Some(warning)) => warning_text(warning).into(),
+        (Some(title), Some(description), None) => StackPanel::new()
             .spacing(2.0)
             .children((title_text(title), description_text(description)))
             .into(),
-        (Some(title), None) => title_text(title).into(),
-        (None, Some(description)) => description_text(description).into(),
-        (None, None) => placeholder(),
+        (Some(title), None, Some(warning)) => StackPanel::new()
+            .spacing(2.0)
+            .children((title_text(title), warning_text(warning)))
+            .into(),
+        (None, Some(description), Some(warning)) => StackPanel::new()
+            .spacing(2.0)
+            .children((description_text(description), warning_text(warning)))
+            .into(),
+        (Some(title), Some(description), Some(warning)) => StackPanel::new()
+            .spacing(2.0)
+            .children((
+                title_text(title),
+                description_text(description),
+                warning_text(warning),
+            ))
+            .into(),
     }
 }
 
@@ -226,6 +255,14 @@ fn description_text(description: &str) -> TextBlock {
         .font_size(12.0)
         .foreground(ThemeBrush::PrimaryText)
         .opacity(0.62)
+        .text_wrapping(TextWrapping::Wrap)
+}
+
+fn warning_text(warning: &str) -> TextBlock {
+    TextBlock::new()
+        .text(warning)
+        .font_size(12.0)
+        .foreground(ThemeBrush::SystemCritical)
         .text_wrapping(TextWrapping::Wrap)
 }
 
